@@ -21,24 +21,39 @@ module RedmineHelpdesk
           )
           Mailer.deliver_issue_edit(self)
         end
+        
+        #SSB this required so owner-email gets reply when Admin replies via email
+        # Force sending to owner if owner-email exists
+				if send_to_owner.nil? || send_to_owner == false
+				  owner_cf = CustomField.find_by_name('owner-email')
+				  owner_email = journalized.custom_value_for(owner_cf).try(:value)
+				  if owner_email.present?
+				    self.send_to_owner = true
+				    self.save(validate: false)
+				  end
+				end
+
+        
+        
         # do not send on private-notes
         if private_notes == true && send_to_owner == true 
           self.send_to_owner = false
           self.save( validate: false )
         end
-        # sending email notifications to the supportclient
+				# sending email notifications to the supportclient
         # only if the send_to_owner checkbox was checked
-        if send_to_owner == true && notes.length != 0
-          issue = self.journalized.reload
-          owner_email = issue.custom_value_for( CustomField.find_by_name('owner-email') ).value
-          HelpdeskMailer.email_to_supportclient(
-            issue, {
-              recipient: owner_email,
-              journal:   self,
-              text:      notes
-            }
-          ).deliver unless owner_email.blank?
-        end
+				if send_to_owner == true && notes.length != 0
+				  issue = self.journalized.reload
+				  owner_email = issue.custom_value_for( CustomField.find_by_name('owner-email') ).value
+				  HelpdeskMailer.email_to_supportclient(
+				    issue, {
+				      recipient: owner_email,
+				      journal:   self,
+				      text:      notes
+				    }
+				  ).deliver unless owner_email.blank?
+				end
+
       end
       
     end # module InstanceMethods

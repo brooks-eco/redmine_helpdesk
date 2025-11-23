@@ -4,135 +4,199 @@ module RedmineHelpdesk
       base.send(:include, InstanceMethods)
 
       base.class_eval do
-        alias_method :dispatch_to_default_without_helpdesk, :dispatch_to_default
-        alias_method :dispatch_to_default, :dispatch_to_default_with_helpdesk
-        # needed for reopening a closed issue
-        alias_method :receive_issue_reply_without_helpdesk, :receive_issue_reply
-        alias_method :receive_issue_reply, :receive_issue_reply_with_helpdesk
+        # Patch dispatch_to_default immediately
+        unless method_defined?(:dispatch_to_default_without_helpdesk)
+          alias_method :dispatch_to_default_without_helpdesk, :dispatch_to_default
+          alias_method :dispatch_to_default, :dispatch_to_default_with_helpdesk
+          Rails.logger.info "[HelpdeskPatch] Aliased dispatch_to_default"
+        end
+
+        # Patch receive_issue_reply safely if it exists
+        if instance_methods.include?(:receive_issue_reply) &&
+           !instance_methods.include?(:receive_issue_reply_without_helpdesk)
+          alias_method :receive_issue_reply_without_helpdesk, :receive_issue_reply
+          alias_method :receive_issue_reply, :receive_issue_reply_with_helpdesk
+          Rails.logger.info "[HelpdeskPatch] Aliased receive_issue_reply"
+        end
       end
     end
 
     module InstanceMethods
       private
-      # Overrides the dispatch_to_default method to
-      # set the owner-email of a new issue created by
-      # an email request
+
+      # Overrides dispatch_to_default to handle helpdesk logic
       def dispatch_to_default_with_helpdesk
-        issue = receive_issue
-        issue.reload # prevent ActiveRecord::StaleObjectError
-        roles = if issue.author.class == AnonymousUser
-          Role.where(builtin: issue.author.id)
-        else
-          issue.author.roles_for_project(issue.project)
-        end
-        # add owner-email only if the author has assigned some role with
-        # permission treat_user_as_supportclient enabled
-        if issue.author.type.eql?("AnonymousUser") || roles.any? {|role| role.allowed_to?(:treat_user_as_supportclient) }
-          sender_email = @email.from.first
-          
-          # any cc handling needed?
-          custom_value = custom_field_value(issue.project,'cc-handling')
-          if (!@email.cc.nil?) && (custom_value.value == '1')
-            carbon_copy = @email[:cc].formatted.join(', ')
-            custom_value = custom_field_value(issue,'copy-to')
-            custom_value.value = carbon_copy
-            custom_value.save( validate: false ) # skip validation!
-          else
-            carbon_copy = nil
-          end
-          
-          issue.description = email_details + issue.description
-          issue.save( validate: false ) # skip validation!
-          
-          custom_value = custom_field_value(issue,'owner-email')
-          if custom_value.value.to_s.strip.empty?
-            custom_value.value = sender_email
-            custom_value.save( validate: false ) # skip validation!
-          else
-            # Email owner field was already set by some preprocess hooks.
-            # So now we need to send message to another recepient.
-            sender_email = custom_value.value.to_s.strip
-          end
-          
-          # regular email sending to known users is done
-          # on the first issue.save. So we need to send
-          # the notification email to the supportclient
-          # on our own.
-          HelpdeskMailer.email_to_supportclient(
-            issue, {
-              recipient:   sender_email,
-              carbon_copy: carbon_copy
-            }
-          ).deliver
-        end
-        after_dispatch_to_default_hook issue
-        return issue
-      end
+        Rails.logger.info "[HelpdeskPatch] dispatch_to_default_with_helpdesk START"
 
-      # let other plugins the chance to override this
-      # method to hook into dispatch_to_default
-      def after_dispatch_to_default_hook(issue)
-      end
-
-      # Fix an issue with email.has_attachments?
-      def add_attachments(obj)
-         if !email.attachments.nil? && email.attachments.size > 0
-           email.attachments.each do |attachment|
-             obj.attachments << Attachment.create(
-               container:    obj,
-               file:         attachment.decoded,
-               filename:     attachment.filename,
-               author:       user,
-               content_type: attachment.mime_type
-             )
-          end
+        issue = nil
+        begin
+          issue = dispatch_to_default_without_helpdesk
+          Rails.logger.info "[HelpdeskPatch] dispatch_to_default_without_helpdesk returned issue ##{issue&.id}"
+        rescue => e
+          Rails.logger.error "[HelpdeskPatch] Error calling original dispatch_to_default: #{e.class} - #{e.message}"
         end
-      end
 
-      # Overrides the receive_issue_reply method
-      def receive_issue_reply_with_helpdesk(issue_id, from_journal=nil)
-        issue = Issue.find_by_id(issue_id)
         return unless issue
 
-        # reopening a closed issues by email
-        custom_value = custom_field_value(issue.project,'reopen-issues-with')
-        if issue.closed? && custom_value.present? && custom_value.value.present?
-          status_id = IssueStatus.where("name = ?", custom_value.value).try(:first).try(:id)
-          unless status_id.nil?
-            issue.status_id = status_id
-            issue.save
+        begin
+          issue.reload
+          Rails.logger.debug "[HelpdeskPatch] Reloaded issue ##{issue.id} to prevent stale object errors"
+
+          # Determine roles
+          roles = issue.author.roles_for_project(issue.project)
+          Rails.logger.debug "[HelpdeskPatch] Roles for issue author: #{roles.map(&:name).join(', ')}"
+
+          # Only act if author is Anonymous or has permission
+          if issue.author.is_a?(AnonymousUser) || roles.any? { |r| r.allowed_to?(:treat_user_as_supportclient) }
+            Rails.logger.info "[HelpdeskPatch] Handling helpdesk email for issue ##{issue.id}"
+
+            # --- CC handling ---
+            cc_value = nil
+            begin
+              cc_field = custom_field_value(issue.project, 'cc-handling')
+              if @email&.cc.present? && cc_field&.value.to_s == '1'
+                cc_value = @email[:cc].formatted.join(', ')
+                copy_to_field = custom_field_value(issue, 'copy-to')
+                if copy_to_field
+                  copy_to_field.value = cc_value
+                  copy_to_field.save(validate: false)
+                  Rails.logger.info "[HelpdeskPatch] CC saved to 'copy-to': #{cc_value}"
+                else
+                  Rails.logger.warn "[HelpdeskPatch] 'copy-to' field not found"
+                end
+              end
+            rescue => e
+              Rails.logger.warn "[HelpdeskPatch] CC handling failed: #{e.message}"
+            end
+
+            # --- Prepend email details to description ---
+            issue.description = email_details + (issue.description || "")
+            begin
+              issue.save(validate: false)
+              Rails.logger.info "[HelpdeskPatch] Prepended email details to issue ##{issue.id}"
+            rescue ActiveRecord::StaleObjectError
+              Rails.logger.warn "[HelpdeskPatch] StaleObjectError on issue ##{issue.id}, retrying save"
+              issue.reload
+              issue.save(validate: false)
+            end
+
+            # --- Owner-email handling ---
+            begin
+              owner_cf = custom_field_value(issue, 'owner-email')
+              sender_email = @email&.from&.first&.to_s
+              if owner_cf.nil?
+                Rails.logger.warn "[HelpdeskPatch] 'owner-email' field not found"
+              elsif owner_cf.value.to_s.strip.empty? && sender_email.present?
+                owner_cf.value = sender_email
+                owner_cf.save(validate: false)
+                Rails.logger.info "[HelpdeskPatch] owner-email set to #{sender_email} for issue ##{issue.id}"
+              else
+                Rails.logger.debug "[HelpdeskPatch] owner-email already set: #{owner_cf.value}"
+              end
+            rescue => e
+              Rails.logger.warn "[HelpdeskPatch] owner-email assignment failed: #{e.message}"
+            end
+
+            # --- Send email to support client ---
+            if sender_email.present?
+              Rails.logger.info "[HelpdeskPatch] Sending supportclient email to #{sender_email}, cc: #{cc_value.inspect}"
+              begin
+                HelpdeskMailer.email_to_supportclient(issue, recipient: sender_email, carbon_copy: cc_value).deliver_now
+                Rails.logger.info "[HelpdeskPatch] Supportclient email sent successfully"
+              rescue => e
+                Rails.logger.error "[HelpdeskPatch] Failed to send supportclient email: #{e.message}"
+              end
+            else
+              Rails.logger.warn "[HelpdeskPatch] No sender email; email not sent"
+            end
+          else
+            Rails.logger.debug "[HelpdeskPatch] Issue author does not require helpdesk handling"
           end
+
+        rescue => e
+          Rails.logger.error "[HelpdeskPatch] Error in dispatch_to_default_with_helpdesk: #{e.class} - #{e.message}"
         end
 
-        # call original method
-        receive_issue_reply_without_helpdesk(issue_id, from_journal)
-
-        # store email-details before each note
-        last_journal = Journal.find(issue.last_journal_id)
-        last_journal.notes = email_details + last_journal.notes
-        last_journal.save
-
-        return last_journal
-      end
-      
-      def custom_field_value(issue,name)
-        custom_field = CustomField.find_by_name(name)
-        CustomValue.where(
-          "customized_id = ? AND custom_field_id = ?", issue.id, custom_field.id
-        ).first
+        after_dispatch_to_default_hook(issue)
+        Rails.logger.info "[HelpdeskPatch] dispatch_to_default_with_helpdesk END for issue ##{issue&.id}"
+        issue
       end
 
+      # Patch receive_issue_reply to add email details to journals
+      def receive_issue_reply_with_helpdesk(issue_id, from_journal = nil)
+        Rails.logger.info "[HelpdeskPatch] receive_issue_reply_with_helpdesk START for issue ##{issue_id}"
+
+        issue = Issue.find_by_id(issue_id)
+        unless issue
+          Rails.logger.warn "[HelpdeskPatch] Issue ##{issue_id} not found"
+          return
+        end
+
+        begin
+          # Reopen closed issues if configured
+          reopen_cf = custom_field_value(issue.project, 'reopen-issues-with')
+          if issue.closed? && reopen_cf&.value.present?
+            status = IssueStatus.find_by(name: reopen_cf.value)
+            if status
+              issue.status = status
+              issue.save(validate: false)
+              Rails.logger.info "[HelpdeskPatch] Reopened issue ##{issue.id} with status '#{status.name}'"
+            else
+              Rails.logger.warn "[HelpdeskPatch] Reopen status '#{reopen_cf.value}' not found"
+            end
+          end
+
+          # Call original method
+          journal = receive_issue_reply_without_helpdesk(issue_id, from_journal)
+          Rails.logger.debug "[HelpdeskPatch] Original receive_issue_reply returned journal ##{journal&.id}"
+
+          # Prepend email details to journal
+          if journal
+            journal.notes = email_details + (journal.notes || "")
+            journal.save(validate: false)
+            Rails.logger.info "[HelpdeskPatch] Prepended email details to journal ##{journal.id}"
+          end
+
+          Rails.logger.info "[HelpdeskPatch] receive_issue_reply_with_helpdesk END for issue ##{issue.id}"
+          journal
+
+        rescue => e
+          Rails.logger.error "[HelpdeskPatch] Error in receive_issue_reply_with_helpdesk: #{e.class} - #{e.message}"
+        end
+      end
+
+      # Fetch custom field value for a project or issue
+      def custom_field_value(obj, name)
+        Rails.logger.debug "[HelpdeskPatch] Fetching custom field '#{name}' for #{obj.class.name} ##{obj.id}"
+        custom_field = CustomField.find_by(name: name)
+        return nil unless custom_field
+
+        CustomValue.where(customized: obj, custom_field_id: custom_field.id).first
+      rescue => e
+        Rails.logger.warn "[HelpdeskPatch] custom_field_value lookup failed: #{e.message}"
+        nil
+      end
+
+      # Generate email details string
       def email_details
-        details =  "From: " + @email[:from].formatted.first + "\n"
-        details << "To:   " + @email[:to].formatted.join(', ') + "\n" if !@email.to.nil?
-        details << "Cc:   " + @email[:cc].formatted.join(', ') + "\n" if !@email.cc.nil?
-        details << "Date: " + @email[:date].to_s + "\n"
+        Rails.logger.debug "[HelpdeskPatch] Building email details string"
+        details = "From: " + (@email[:from]&.formatted&.first.to_s || "") + "\n"
+        details << "To:   " + (@email[:to]&.formatted&.join(', ') || "") + "\n"
+        details << "Cc:   " + (@email[:cc]&.formatted&.join(', ') || "") + "\n"
+        details << "Date: " + (@email[:date].to_s || "") + "\n"
         "<pre>\n" + Mail::Encodings.unquote_and_convert_to(details, 'utf-8') + "</pre>\n\n"
       end
 
-    end # module InstanceMethods
-  end # module MailHandlerPatch
-end # module RedmineHelpdesk
+      def after_dispatch_to_default_hook(issue)
+        Rails.logger.debug "[HelpdeskPatch] after_dispatch_to_default_hook called for issue ##{issue&.id}"
+      end
 
-# Add module to MailHandler class
-MailHandler.send(:include, ::RedmineHelpdesk::MailHandlerPatch)
+    end # InstanceMethods
+  end # MailHandlerPatch
+end # RedmineHelpdesk
+
+# Include patch safely
+if defined?(MailHandler) && !MailHandler.included_modules.include?(RedmineHelpdesk::MailHandlerPatch)
+  MailHandler.send(:include, RedmineHelpdesk::MailHandlerPatch)
+  Rails.logger.info "[HelpdeskPatch] MailHandlerPatch included successfully"
+end
